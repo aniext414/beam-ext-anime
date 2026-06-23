@@ -3,10 +3,10 @@ const assert = require('node:assert');
 const makeAnime = require('../controller/index.cjs');
 
 // extract() reads the page via helpers.probe (the generalized episode-list + MAL-id DOM scraper, validated live)
-// and fetches the BACKUP skip data from our jsDelivr mirror via ctx.http. The PRIMARY source is the live AniSkip
-// API, emitted as a chaptersSource hint the RECEIVER resolves JIT (not fetched here). So a successful extract
-// carries BOTH: chaptersSource (live AniSkip, primary) + inline chapters (mirror, backup) when the mirror has the
-// episode. Here we stub `probe` with canned findings and route `http` by URL (jsDelivr mirror vs AniList search).
+// and fetches BACKUP skip data from our jsDelivr mirror via ctx.http. It emits a single ordered `chapters` SOURCE
+// list (highest priority first): a `url-fetch` source = the live AniSkip API (the receiver resolves it JIT), then
+// an `inline` source = the mirror chapters (linear-scaled to the encode via the episode's `len`). Here we stub
+// `probe` with canned findings and route `http` by URL (jsDelivr mirror vs AniList search).
 
 const SKIP = /cdn\.jsdelivr\.net\/gh\/aniext414\/anime-skip.*\/data\/skip\/(\d+)\.json/;
 const ANILIST = /graphql\.anilist\.co/;
@@ -34,9 +34,10 @@ function makeHttp({ skip = {}, anilist = null } = {}) {
 }
 
 const aniListMedia = (idMal, name) => [{ idMal, title: { romaji: name, english: name, native: '' }, synonyms: [] }];
+const urlFetch = (mal, ep) => (s) => s && s.type === 'url-fetch' && new RegExp(`skip-times/${mal}/${ep}\\b`).test(s.data.url);
 
-test('anime extract: page MAL id → AniSkip primary (chaptersSource) + mirror backup (inline chapters), no AniList call', async () => {
-  const { http, hits } = makeHttp({ skip: { 54321: { '2': { op: [10, 100], ed: [1300, 1390] } } } });
+test('anime extract: page MAL id → chapters = [url-fetch AniSkip, inline mirror w/ scale], no AniList call', async () => {
+  const { http, hits } = makeHttp({ skip: { 54321: { '2': { op: [10, 100], ed: [1300, 1390], len: 1440 } } } });
   const ext = makeAnime({ http });
   const probe = async () => ({
     episodes: [
@@ -49,11 +50,16 @@ test('anime extract: page MAL id → AniSkip primary (chaptersSource) + mirror b
   });
   const out = await ext.extract({ title: 'Some Show Episode 2' }, { probe });
   assert.ok(out, 'returns findings');
-  assert.match(out.chaptersSource.url, /skip-times\/54321\/2\b/, 'PRIMARY: live AniSkip for the page id+episode');
-  assert.deepEqual(out.chapters, [
-    { startS: 10, endS: 100, title: 'Intro', skip: true },
-    { startS: 1300, endS: 1390, title: 'Outro', skip: true },
-  ], 'BACKUP: mirror inline chapters');
+  assert.equal(out.chapters.length, 2);
+  assert.ok(urlFetch(54321, 2)(out.chapters[0]), 'PRIMARY: live AniSkip url-fetch source');
+  assert.deepEqual(out.chapters[1], {
+    type: 'inline',
+    data: [
+      { startS: 10, endS: 100, title: 'Intro', skip: true },
+      { startS: 1300, endS: 1390, title: 'Outro', skip: true },
+    ],
+    scale: { mode: 'linear', ref: 1440 },
+  }, 'BACKUP: mirror inline source, linear-scaled to the episode length');
   assert.equal(out.playlist.length, 2);
   assert.equal(out.playlist[0].title, 'Ep1. E1', 'carousel label is "Ep<n>. <title>"');
   assert.equal(out.playlist[0].thumb, 'https://x/poster.jpg', 'no own thumb → series poster fallback');
@@ -62,8 +68,8 @@ test('anime extract: page MAL id → AniSkip primary (chaptersSource) + mirror b
   assert.deepEqual(hits.skip, [54321], 'fetched the mirror file once for the page id');
 });
 
-test('anime extract: each forward-queue item carries AniSkip primary + its own mirror backup, from one fetch', async () => {
-  const { http, hits } = makeHttp({ skip: { 54321: { '1': { op: [5, 95] }, '2': { op: [10, 100], ed: [1300, 1390] } } } });
+test('anime extract: each forward-queue item carries its own ordered chapters sources, from one fetch', async () => {
+  const { http, hits } = makeHttp({ skip: { 54321: { '1': { op: [5, 95], len: 1440 }, '2': { op: [10, 100], ed: [1300, 1390], len: 1440 } } } });
   const ext = makeAnime({ http });
   const probe = async () => ({
     episodes: [
@@ -77,50 +83,47 @@ test('anime extract: each forward-queue item carries AniSkip primary + its own m
   });
   const out = await ext.extract({ title: 'Some Show Episode 1' }, { probe });
   assert.equal(out.playlist.length, 3);
-  assert.match(out.playlist[0].chaptersSource.url, /skip-times\/54321\/1\b/);
-  assert.match(out.playlist[1].chaptersSource.url, /skip-times\/54321\/2\b/);
-  assert.match(out.playlist[2].chaptersSource.url, /skip-times\/54321\/3\b/, 'primary present even with no mirror backup');
-  assert.deepEqual(out.playlist[0].chapters, [{ startS: 5, endS: 95, title: 'Intro', skip: true }]);
-  assert.deepEqual(out.playlist[1].chapters, [
+  // ep1 + ep2: AniSkip url-fetch primary + inline mirror backup
+  assert.ok(urlFetch(54321, 1)(out.playlist[0].chapters[0]));
+  assert.equal(out.playlist[0].chapters[1].type, 'inline');
+  assert.deepEqual(out.playlist[1].chapters[1].data, [
     { startS: 10, endS: 100, title: 'Intro', skip: true },
     { startS: 1300, endS: 1390, title: 'Outro', skip: true },
   ]);
-  assert.ok(!out.playlist[2].chapters, 'episode with no mirror data carries no backup chapters');
+  // ep3: only the AniSkip primary (no mirror backup)
+  assert.equal(out.playlist[2].chapters.length, 1);
+  assert.ok(urlFetch(54321, 3)(out.playlist[2].chapters[0]));
   assert.equal(hits.skip.length, 1, 'one fetch covered the whole series');
 });
 
-test('anime extract: mirror lacks the episode → primary AniSkip only, no backup', async () => {
-  const { http } = makeHttp({ skip: { 54321: { '1': { op: [5, 95] } } } }); // has ep1, not ep2
+test('anime extract: no mirror data for the episode → chapters = [url-fetch AniSkip] only', async () => {
+  const { http } = makeHttp({ skip: { 54321: { '1': { op: [5, 95], len: 1440 } } } }); // has ep1, not ep2
   const ext = makeAnime({ http });
   const probe = async () => ({ episodes: [], current: -1, malId: 54321, poster: '' });
   const out = await ext.extract({ title: 'Some Show Episode 2' }, { probe });
   assert.ok(out);
-  assert.match(out.chaptersSource.url, /skip-times\/54321\/2\b/, 'live AniSkip primary still emitted');
-  assert.ok(!out.chapters, 'no mirror backup for ep2');
+  assert.equal(out.chapters.length, 1);
+  assert.ok(urlFetch(54321, 2)(out.chapters[0]), 'live AniSkip primary still emitted');
 });
 
-test('anime extract: no page MAL id → title→AniList lookup, then primary + mirror backup', async () => {
-  const { http, hits } = makeHttp({ skip: { 999: { '3': { op: [0, 90] } } }, anilist: aniListMedia(999, 'Some Show') });
+test('anime extract: no page MAL id → title→AniList lookup, then sources', async () => {
+  const { http, hits } = makeHttp({ skip: { 999: { '3': { op: [0, 90], len: 1410 } } }, anilist: aniListMedia(999, 'Some Show') });
   const ext = makeAnime({ http });
   const probe = async () => ({ episodes: [], current: -1, malId: null }); // page exposed no id and no list
   const out = await ext.extract({ title: 'Some Show Episode 3' }, { probe });
   assert.ok(out);
   assert.ok(hits.anilist > 0, 'AniList consulted as the fallback');
-  assert.match(out.chaptersSource.url, /skip-times\/999\/3\b/);
-  assert.deepEqual(out.chapters, [{ startS: 0, endS: 90, title: 'Intro', skip: true }]);
+  assert.ok(urlFetch(999, 3)(out.chapters[0]));
+  assert.deepEqual(out.chapters[1], { type: 'inline', data: [{ startS: 0, endS: 90, title: 'Intro', skip: true }], scale: { mode: 'linear', ref: 1410 } });
   assert.ok(!out.playlist, 'no playlist when the page had no episode list');
 });
 
-test('anime extract: works with no probe at all (skip data only)', async () => {
-  const { http } = makeHttp({ skip: { 111: { '1': { op: [2, 92], recap: [92, 110] } } }, anilist: aniListMedia(111, 'X') });
+test('anime extract: mirror entry without len → inline source carries no scale', async () => {
+  const { http } = makeHttp({ skip: { 111: { '1': { op: [2, 92] } } }, anilist: aniListMedia(111, 'X') }); // no len
   const ext = makeAnime({ http });
   const out = await ext.extract({ title: 'X Episode 1' }, {}); // no helpers.probe
   assert.ok(out);
-  assert.match(out.chaptersSource.url, /skip-times\/111\/1\b/);
-  assert.deepEqual(out.chapters, [
-    { startS: 2, endS: 92, title: 'Intro', skip: true },
-    { startS: 92, endS: 110, title: 'Recap', skip: true },
-  ]);
+  assert.deepEqual(out.chapters[1], { type: 'inline', data: [{ startS: 2, endS: 92, title: 'Intro', skip: true }] }, 'no len ⇒ no scale rule');
 });
 
 test('skipChapters: maps op/ed/recap → labelled skip chapters; drops invalid/missing', () => {
@@ -131,6 +134,15 @@ test('skipChapters: maps op/ed/recap → labelled skip chapters; drops invalid/m
   assert.equal(makeAnime.skipChapters({ '2': { op: [10, 100] } }, 5), null, 'missing episode → null');
   assert.equal(makeAnime.skipChapters({ '2': { op: [50, 50] } }, 2), null, 'zero-length interval dropped → null');
   assert.equal(makeAnime.skipChapters(null, 1), null, 'no data → null');
+});
+
+test('chapterSourcesFor: AniSkip url-fetch first; mirror inline (scaled) only when present', () => {
+  const withMirror = makeAnime.chapterSourcesFor(7, 1, { '1': { op: [5, 95], len: 1400 } });
+  assert.equal(withMirror[0].type, 'url-fetch');
+  assert.deepEqual(withMirror[1], { type: 'inline', data: [{ startS: 5, endS: 95, title: 'Intro', skip: true }], scale: { mode: 'linear', ref: 1400 } });
+  const noMirror = makeAnime.chapterSourcesFor(7, 9, { '1': { op: [5, 95] } }); // ep 9 absent
+  assert.equal(noMirror.length, 1);
+  assert.equal(noMirror[0].type, 'url-fetch');
 });
 
 test('episodeLabel: "Ep<n>. <title>", de-duplicating a leading episode marker', () => {
