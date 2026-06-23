@@ -1,0 +1,26 @@
+{
+  "id": "anime",
+  "name": "Anime (episode list + skip data)",
+  "sites": [
+    "*anisuge*/*",
+    "*anime.nexus*/*",
+    "*anizone.to/*",
+    "*miruro*/*",
+    "*anitaku*/*",
+    "*animepahe*/*",
+    "*anify.to/*",
+    "*animetsu*/*",
+    "*kickass-anime*/*",
+    "*animex.one/*",
+    "*animegg.org/*",
+    "*animestream*/*",
+    "*kissanime*/*",
+    "*allmanga.to/*",
+    "*aniworld.to/*",
+    "*wcostream*/*",
+    "*justanime*/*",
+    "*123animes*/*"
+  ],
+  "needs": ["http"],
+  "facets": { "controller": true, "receiver": false }
+}

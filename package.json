@@ -1,0 +1,7 @@
+{
+  "name": "beam-ext-anime",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Anime content extension for Beam/media_caster: controller-only capture facet (recognises anime sites, resolves series→MAL id via AniList, emits a generic AniSkip chaptersSource). Loaded by the core via gather-extensions → ext-staged.",
+  "scripts": { "test": "node --test \"test/**/*.test.cjs\"" }
+}
