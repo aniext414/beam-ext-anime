@@ -8,11 +8,12 @@
 //
 // All the ANIME-SPECIFIC work lives here (the receiver's chapter resolver is generic and domain-agnostic): we
 // resolve the series → MAL id ourselves (AniList, Jikan fallback; via ctx.http) and emit an ordered `chapters`
-// SOURCE list (highest priority first): the live AniSkip API as a `url-fetch` source (the receiver resolves it
-// JIT, duration-scaled), then our jsDelivr-hosted mirror (anime-skip repo: one file per anime, every episode) as
-// an `inline` source scaled to the encode length. The receiver shows the mirror at once and supersedes it with
-// live AniSkip when that resolves — so skips work even when AniSkip is down (the outage that motivated the
-// mirror). matchRef returns null (no static URL→ref).
+// SOURCE list (highest priority first): our jsDelivr-hosted skip MIRROR (anime-skip repo) as the PRIMARY
+// `url-fetch` source, then the live AniSkip API as a FALLBACK `url-fetch`. The mirror ships every candidate
+// submission (one per distinct encode length); the receiver's `select` keeps, per skip type, the one whose length
+// is nearest the real playback duration — so op AND ed both survive, accurately timed. The live fallback (with
+// episodeLength=0, which returns both types) covers anime not yet in the daily mirror; the receiver shows it
+// immediately and upgrades to the mirror once that resolves post-load. matchRef returns null (no static URL→ref).
 
 // A resolved cast title → { title, episode }. Handles "<Series> Episode <N>", "<Series> · Episode <N>" (the
 // slug-humanized form), and "<Series> Ep <N>"; a title with no episode marker (movie/OVA) → episode 1.
@@ -91,63 +92,48 @@ async function searchJikan(http, title) {
   try { const d = JSON.parse(await res.text()); return (d && Array.isArray(d.data) && d.data[0] && d.data[0].mal_id) || null; } catch { return null; }
 }
 
-// PRIMARY skip source: a generic fetch+parse spec the receiver runs as-is (op/ed/recap → skip-moments). The
-// `{duration}` token is filled in by the receiver's resolver with the actual playback length, so AniSkip SCALES
-// op/ed to this cut (different encodes vary in length; episodeLength=0 would return unscaled, drifting times).
-// The mirror (below) is the backup the receiver shows until/unless this resolves.
+// Our jsDelivr-hosted skip MIRROR: ONE file per anime (every episode), keyed by MAL id — see the anime-skip repo.
+// jsDelivr's CDN edge IS the cache, so we keep none of our own. Shape: { malId, episodes: { "<ep>": [ {type,s,e,
+// len?,votes}, … ] } } — an array of candidate submissions per episode (one per distinct encode length), times in
+// seconds. `len` is the episode length each was timed against.
+const SKIP_CDN = 'https://cdn.jsdelivr.net/gh/aniext414/anime-skip@main/data/skip';
+const SKIP_LABEL = { op: 'Intro', ed: 'Outro', recap: 'Recap' };
+
+// PRIMARY: the whole-series mirror file; `items` selects THIS episode's candidate array, then the receiver's
+// `select` keeps, per skip type, the candidate whose recorded length is nearest the real playback duration (votes
+// break ties). So both op and ed survive, each from the submission timed against the encode most like ours — no
+// length filter dropping a type. NOTE: the `items` path is dotted, so a non-integer episode key ("5.5", ≈0.01% of
+// the data) can't be addressed and falls through to the live source below; acceptable.
+function mirrorSource(malId, episode) {
+  return {
+    url: `${SKIP_CDN}/${malId}.json`,
+    items: `episodes.${episode}`, start: 's', end: 'e', title: 'type',
+    skipValues: ['op', 'ed', 'recap'], titleMap: SKIP_LABEL,
+    select: { group: 'type', sort: [{ by: 'len', near: true }, { by: 'votes', dir: 'desc' }] },
+  };
+}
+
+// FALLBACK: the live AniSkip API. episodeLength=0 returns the most-voted op AND ed regardless of length — passing
+// the real length FILTERS server-side and silently drops the type whose submissions used a different length (the
+// "intro but no outro" bug). Covers anime not yet in the daily mirror. Times are unscaled (a fallback), and the
+// receiver upgrades to the higher-priority mirror once that resolves.
 function aniskipSource(malId, episode) {
   return {
-    url: `https://api.aniskip.com/v2/skip-times/${malId}/${episode}?types[]=op&types[]=ed&episodeLength={duration}`,
+    url: `https://api.aniskip.com/v2/skip-times/${malId}/${episode}?types[]=op&types[]=ed&episodeLength=0`,
     items: 'results', start: 'interval.startTime', end: 'interval.endTime', title: 'skipType',
     skipValues: ['op', 'ed', 'mixed-op', 'mixed-ed', 'recap'],
     titleMap: { op: 'Intro', ed: 'Outro', 'mixed-op': 'Intro', 'mixed-ed': 'Outro', recap: 'Recap' },
   };
 }
 
-// Our jsDelivr-hosted skip mirror: ONE file per anime (every episode), keyed by MAL id — see the anime-skip
-// repo. jsDelivr's CDN edge IS the cache, so we keep none of our own. Shape: { malId, episodes: { "<ep>": {
-// len, op:[s,e], ed:[s,e], recap:[s,e] } } }, times in seconds. `len` is the episode length the times were
-// authored against; the receiver scales them to the real encode length (scale:{mode:'linear',ref:len}).
-const SKIP_CDN = 'https://cdn.jsdelivr.net/gh/aniext414/anime-skip@main/data/skip';
-const SKIP_LABEL = { op: 'Intro', ed: 'Outro', recap: 'Recap' };
-
-// Fetch a series' whole skip file once; the caller reads each episode it needs out of the result.
-async function fetchSkipFile(http, malId) {
-  if (!malId || typeof http !== 'function') return null;
-  try {
-    const res = await http(`${SKIP_CDN}/${malId}.json`);
-    if (!res || (typeof res.status === 'number' && res.status >= 400)) return null; // 404 ⇒ no data for this anime
-    const data = JSON.parse(await res.text());
-    return (data && data.episodes) || null;
-  } catch { return null; }
-}
-
-// One episode's { op, ed, recap } [start,end] pairs → explicit skip chapters (the extension owns `skip`).
-function skipChapters(episodes, episode) {
-  const ep = episodes && episodes[String(episode)];
-  if (!ep) return null;
-  const out = [];
-  for (const k of ['op', 'ed', 'recap']) {
-    const v = ep[k];
-    if (Array.isArray(v) && v.length === 2 && v[1] > v[0]) out.push({ startS: v[0], endS: v[1], title: SKIP_LABEL[k], skip: true });
-  }
-  return out.length ? out : null;
-}
-
-// The ordered `chapters` source list for one episode: live AniSkip first (PRIMARY — the receiver resolves it JIT,
-// duration-scaled), our jsDelivr mirror second (BACKUP — inline, linear-scaled to the real encode via `len`). The
-// receiver shows the backup at once and supersedes it with AniSkip when that resolves; if AniSkip is down the
-// mirror stays. Returns [{type:'url-fetch',…}, {type:'inline',…}] (mirror entry omitted when we have no data).
-function chapterSourcesFor(malId, episode, episodes) {
-  const sources = [{ type: 'url-fetch', data: aniskipSource(malId, episode) }];
-  const inline = skipChapters(episodes, episode);
-  if (inline) {
-    const src = { type: 'inline', data: inline };
-    const ep = episodes[String(episode)];
-    if (ep && ep.len > 0) src.scale = { mode: 'linear', ref: ep.len };
-    sources.push(src);
-  }
-  return sources;
+// The ordered `chapters` source list for one episode: the mirror (PRIMARY — all candidates, receiver picks the
+// best per type) then live AniSkip (FALLBACK). Both are `url-fetch` the receiver resolves JIT, so no per-episode
+// data needs fetching here — a 404 from either just yields no chapters and the next source covers it.
+function chapterSourcesFor(malId, episode) {
+  return [
+    { type: 'url-fetch', data: mirrorSource(malId, episode) },
+    { type: 'url-fetch', data: aniskipSource(malId, episode) },
+  ];
 }
 
 // Runs IN THE PAGE via helpers.probe (stringified with .toString(), so it must reference ONLY page globals —
@@ -261,16 +247,12 @@ module.exports = function makeAnimeExtension(ctx = {}) {
       let malId = dom && Number.isInteger(dom.malId) ? dom.malId : null;
       if (!malId && id) malId = await titleToMal(id.title);
 
-      // Fetch our jsDelivr skip mirror once (one file = the whole series). It's the BACKUP source, reused below for
-      // the current episode and every queued one — a single request, not a cache.
-      const episodes = malId ? await fetchSkipFile(ctx.http, malId) : null;
-
       const out = {};
-      if (malId && id) out.chapters = chapterSourcesFor(malId, id.episode, episodes); // ordered: AniSkip primary + mirror backup
+      if (malId && id) out.chapters = chapterSourcesFor(malId, id.episode); // ordered: mirror primary + live AniSkip fallback
       if (dom && Array.isArray(dom.episodes) && dom.episodes.length > 1) { // the series' episode list → carousel
         out.playlist = dom.episodes.map((e) => {
           const item = { url: e.url, title: episodeLabel(e.number, e.title), thumb: e.thumb || dom.poster || '' }; // "Ep<n>. <title>"; own thumb, else the series poster
-          if (malId) item.chapters = chapterSourcesFor(malId, e.number, episodes); // each queued episode carries its own ordered sources → receiver can auto-skip when it self-advances
+          if (malId) item.chapters = chapterSourcesFor(malId, e.number); // each queued episode carries its own sources → receiver resolves + auto-skips when it self-advances
           return item;
         });
         out.playlistCurrent = dom.current >= 0 ? dom.current : 0;
@@ -281,7 +263,8 @@ module.exports = function makeAnimeExtension(ctx = {}) {
 };
 
 module.exports.parseTitleEpisode = parseTitleEpisode; // exported for unit tests
-module.exports.skipChapters = skipChapters;
+module.exports.mirrorSource = mirrorSource;
+module.exports.aniskipSource = aniskipSource;
 module.exports.chapterSourcesFor = chapterSourcesFor;
 module.exports.bestMalMatch = bestMalMatch;
 module.exports.normTitle = normTitle;
