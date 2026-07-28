@@ -80,6 +80,36 @@ test('anime extract: each forward-queue item carries its own ordered chapters so
   assert.deepEqual(hits.skip, [], 'no upfront skip fetch — each episode resolves JIT on the receiver');
 });
 
+test('anime extract: caches the list across episodes — reacquires only when the episode is not in it (tri-state playlist)', async () => {
+  const { http } = makeHttp();
+  const ext = makeAnime({ http });
+  let scrapes = 0;
+  const list12 = { episodes: [{ url: 'https://x/ep-1', number: 1, title: 'E1', thumb: '' }, { url: 'https://x/ep-2', number: 2, title: 'E2', thumb: '' }], current: -1, malId: 111, poster: '' };
+  const list123 = { episodes: [{ url: 'https://x/ep-1', number: 1 }, { url: 'https://x/ep-2', number: 2 }, { url: 'https://x/ep-3', number: 3 }], current: -1, malId: 111, poster: '' };
+  let dom = list12;
+  const probe = async () => { scrapes++; return dom; };
+
+  // 1) First cast → reacquire, REPLACE with the list, current = ep 2's index.
+  let out = await ext.extract({ title: 'Show Episode 2' }, { probe });
+  assert.equal(scrapes, 1, 'first cast scrapes');
+  assert.equal(out.playlist.length, 2);
+  assert.equal(out.playlistCurrent, 1);
+
+  // 2) Next episode already in the cached list → NO re-scrape, but STILL returns the full cached list with the new
+  //    current (the extension always provides it; the CASTER decides whether to actually re-send it to the receiver).
+  out = await ext.extract({ title: 'Show Episode 1' }, { probe });
+  assert.equal(scrapes, 1, 'an in-cache episode advance does not re-scrape');
+  assert.equal(out.playlist.length, 2, 'still returns the cached list (caster gates the send)');
+  assert.equal(out.playlistCurrent, 0, 'current points at ep 1');
+
+  // 3) Episode OUTSIDE the cached list → reacquire; the page now shows the bigger list → REPLACE, current = ep 3.
+  dom = list123;
+  out = await ext.extract({ title: 'Show Episode 3' }, { probe });
+  assert.equal(scrapes, 2, 'an episode outside the cached list reacquires');
+  assert.equal(out.playlist.length, 3);
+  assert.equal(out.playlistCurrent, 2);
+});
+
 test('anime extract: no page MAL id → title→AniList lookup, then sources', async () => {
   const { http, hits } = makeHttp({ anilist: aniListMedia(999, 'Some Show') });
   const ext = makeAnime({ http });
@@ -89,7 +119,7 @@ test('anime extract: no page MAL id → title→AniList lookup, then sources', a
   assert.ok(hits.anilist > 0, 'AniList consulted as the fallback');
   assert.ok(mirrorSrc(999, 3)(out.chapters[0]), 'mirror primary for the resolved id');
   assert.ok(liveSrc(999, 3)(out.chapters[1]), 'live fallback');
-  assert.ok(!out.playlist, 'no playlist when the page had no episode list');
+  assert.deepEqual(out.playlist, [], 'a page with no episode list clears the queue (empty playlist) rather than keeping a stale one');
 });
 
 test('anime extract: unidentifiable title (no id, AniList miss) → no chapters', async () => {

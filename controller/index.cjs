@@ -175,33 +175,54 @@ function scrapeEpisodesAndMal() {
       add(el, true);
     });
     // Group the numbered links by a stable container (parent's parent — the list element), score each by how many
-    // DISTINCT, roughly-SEQUENTIAL numbers it holds; the winner is the episode list (beats related/season grids).
-    var groups = new Map(), best = null, bestScore = -1, j;
+    // DISTINCT, roughly-SEQUENTIAL numbers it holds; the winner ANCHORS the episode list (beats related/season grids).
+    var groups = new Map(), j;
     for (j = 0; j < sig.length; j++) {
       var p = sig[j].el.parentElement, key = (p && p.parentElement) || p || document.body;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(sig[j]);
     }
-    groups.forEach(function (arr) {
+    var best = null, bestKey = null, bestScore = -1;
+    groups.forEach(function (arr, gkey) {
       if (arr.length < 2) return;
       var distinct = {}, k; for (k = 0; k < arr.length; k++) distinct[arr[k].n] = 1;
       var sorted = arr.map(function (x) { return x.n; }).sort(function (x, y) { return x - y; });
       var seq = 0, s; for (s = 1; s < sorted.length; s++) if (sorted[s] - sorted[s - 1] <= 2) seq++;
       var score = Object.keys(distinct).length + seq;
-      if (score > bestScore) { bestScore = score; best = arr; }
+      if (score > bestScore) { bestScore = score; best = arr; bestKey = gkey; }
     });
+    // Gather EVERY range of the list, not just the winning one. A paginated episode list renders each range
+    // (1-100, 101-170, …) as a SIBLING container, all present in the DOM at once — the ranges you're not on are
+    // display:none. Merge sibling groups that CONTIGUOUSLY EXTEND the winner's number range (disjoint + adjacent to an
+    // end), so 1-100 + 101-170 + 171-… stitch into one list, but a related/season/"latest" grid beside it (overlapping
+    // or far-off numbers) can't inject wrong URLs for real episode numbers. Generic (no per-site selectors): a
+    // single-list site has no siblings ⇒ no-op; DOM-order + de-dup below stitch the ranges into one 1..N list.
+    var extent = function (arr) { var lo = Infinity, hi = -Infinity, z; for (z = 0; z < arr.length; z++) { if (arr[z].n < lo) lo = arr[z].n; if (arr[z].n > hi) hi = arr[z].n; } return { lo: lo, hi: hi }; };
+    var picked = best ? best.slice() : [];
+    if (best && bestKey && bestKey.parentElement) {
+      var range = extent(best), sibs = [];
+      groups.forEach(function (arr, gkey) { if (gkey !== bestKey && arr.length >= 2 && gkey.parentElement === bestKey.parentElement) sibs.push(arr); });
+      var grew = true;
+      while (grew) { // iterate so 1-100 → 101-170 → 171-240 chain even when each is adjacent to the PREVIOUS range
+        grew = false;
+        for (var si = 0; si < sibs.length; si++) {
+          if (!sibs[si]) continue;
+          var re = extent(sibs[si]);
+          if ((re.lo > range.hi && re.lo - range.hi <= 2) || (re.hi < range.lo && range.lo - re.hi <= 2)) {
+            picked = picked.concat(sibs[si]); range.lo = Math.min(range.lo, re.lo); range.hi = Math.max(range.hi, re.hi); sibs[si] = null; grew = true;
+          }
+        }
+      }
+    }
     var eps = [], q;
-    if (best) {
-      best.sort(function (x, y) { return (x.el.compareDocumentPosition(y.el) & 4) ? -1 : 1; }); // DOM order
+    if (picked.length) {
+      picked.sort(function (x, y) { return (x.el.compareDocumentPosition(y.el) & 4) ? -1 : 1; }); // DOM order across ranges
       var seen = {};
-      for (q = 0; q < best.length; q++) {
-        var e = best[q]; if (seen[e.n]) continue; seen[e.n] = 1;
+      for (q = 0; q < picked.length; q++) {
+        var e = picked[q]; if (seen[e.n]) continue; seen[e.n] = 1;
         eps.push({ url: e.url, number: e.n, title: ((e.el.getAttribute && e.el.getAttribute('title')) || e.txt || ('Episode ' + e.n)).slice(0, 80), thumb: e.thumb });
       }
     }
-    var cur = -1, here = location.href.replace(/[#?].*$/, ''), r;
-    for (r = 0; r < eps.length; r++) if (eps[r].url && eps[r].url.replace(/[#?].*$/, '') === here) { cur = r; break; }
-    if (cur < 0 && best) for (r = 0; r < best.length; r++) if (/\b(active|current|selected|playing|watching)\b/i.test(best[r].el.className || '')) { cur = r; break; }
     var malId = null;
     var ml = document.querySelector('a[href*="myanimelist.net/anime/"]');
     if (ml && (m = /anime\/(\d+)/.exec(ml.getAttribute('href') || ''))) malId = parseInt(m[1], 10);
@@ -216,13 +237,27 @@ function scrapeEpisodesAndMal() {
       if (pc) poster = pc.getAttribute('data-src') || pc.getAttribute('src') || poster;
     }
     poster = poster ? abs(poster) : '';
-    return (eps.length || malId) ? { episodes: eps, current: cur, malId: malId, poster: poster } : null;
+    return (eps.length || malId) ? { episodes: eps, malId: malId, poster: poster } : null; // host places the current episode (indexInList); no in-page `current`
   } catch (e) { return null; }
 }
 const SCRAPE_JS = '(' + scrapeEpisodesAndMal.toString() + ')()';
 
+// Where does this episode sit in a scraped list? By canonical page URL first, then episode number (a paginated
+// site can renumber/reflow, but the number is stable). -1 ⇒ not in this list.
+function indexInList(episodes, curUrl, curNum) {
+  if (!Array.isArray(episodes)) return -1;
+  if (curUrl) for (let i = 0; i < episodes.length; i++) { const u = episodes[i] && episodes[i].url; if (u && u.replace(/[#?].*$/, '') === curUrl) return i; }
+  if (curNum != null) for (let i = 0; i < episodes.length; i++) if (episodes[i] && episodes[i].number === curNum) return i;
+  return -1;
+}
+
 module.exports = function makeAnimeExtension(ctx = {}) {
   const idMalCache = new Map(); // lower-cased title → Promise<number|null>
+  // The last episode list we scraped, kept ACROSS casts (this extension object outlives individual episode casts).
+  // We only re-scrape ("reacquire") when the episode being cast isn't already in it — so casting each episode of a
+  // page doesn't re-read the DOM, and the receiver's playlist is only replaced when the list actually turns over
+  // (a new series, or crossing a pagination boundary like ep 100 → 101). null ⇒ nothing cached yet / single-video page.
+  let listCache = null; // { episodes:[{url,number,title,thumb}], malId, poster }
   function titleToMal(title) {
     const key = String(title || '').toLowerCase().trim();
     if (!key || typeof ctx.http !== 'function') return Promise.resolve(null);
@@ -239,24 +274,48 @@ module.exports = function makeAnimeExtension(ctx = {}) {
 
     extract: async (pageInfo, helpers) => {
       const id = parseTitleEpisode(pageInfo && pageInfo.title);
-      // Read the rendered page (generic DOM heuristic): the series' episode list + any MAL id it exposes.
-      let dom = null;
-      if (helpers && typeof helpers.probe === 'function') { try { dom = await helpers.probe(SCRAPE_JS); } catch { /* page gone / blocked */ } }
-      // MAL id: prefer the page's OWN exact id over a fuzzy title→AniList match; fall back to the lookup only when
-      // the page doesn't expose one.
-      let malId = dom && Number.isInteger(dom.malId) ? dom.malId : null;
+      const curUrl = (pageInfo && (pageInfo.url || pageInfo.loc)) ? String(pageInfo.url || pageInfo.loc).replace(/[#?].*$/, '') : ''; // desktop passes `loc`, Android `url`
+      const curNum = id ? id.episode : null;
+
+      // REACQUIRE (re-scrape) only when the cast episode isn't already in the cached list — a first cast, a new
+      // series, or a pagination boundary. The next episode of the same page reuses the cache (no re-scrape).
+      let idx = listCache ? indexInList(listCache.episodes, curUrl, curNum) : -1;
+      let scraped = null;
+      if (idx < 0) {
+        if (helpers && typeof helpers.probe === 'function') { try { scraped = await helpers.probe(SCRAPE_JS); } catch { /* page gone / blocked */ } }
+        const eps = scraped && Array.isArray(scraped.episodes) ? scraped.episodes : [];
+        if (eps.length > 1) {
+          listCache = { episodes: eps, malId: scraped.malId, poster: scraped.poster };
+          idx = indexInList(listCache.episodes, curUrl, curNum);
+        } else {
+          listCache = null; // no episode list on this page (movie / single video / blocked)
+        }
+      }
+
+      // MAL id: prefer the page's OWN exact id (cached or freshly scraped) over a fuzzy title→AniList match.
+      let malId = (listCache && Number.isInteger(listCache.malId) && listCache.malId)
+        || (scraped && Number.isInteger(scraped.malId) && scraped.malId) || null;
       if (!malId && id) malId = await titleToMal(id.title);
 
       const out = {};
       if (malId && id) out.chapters = chapterSourcesFor(malId, id.episode); // ordered: mirror primary + live AniSkip fallback
-      if (dom && Array.isArray(dom.episodes) && dom.episodes.length > 1) { // the series' episode list → carousel
-        out.playlist = dom.episodes.map((e) => {
-          const item = { url: e.url, title: episodeLabel(e.number, e.title), thumb: e.thumb || dom.poster || '' }; // "Ep<n>. <title>"; own thumb, else the series poster
+
+      // ALWAYS hand back the current list (from cache or the fresh scrape). Whether it actually goes on the wire is
+      // the CASTER's call — it forwards the queue only when the receiver doesn't already hold this exact list, so a
+      // restart/reconnect re-provisions it while an unchanged same-list advance sends nothing (see the caster's
+      // sent-queue signature). We omit the list only when the current episode can't be placed (probe failed, or the
+      // scraped page's ranges don't include what's playing), and clear ([]) when the page has no episode list at all.
+      if (listCache && idx >= 0) {
+        out.playlist = listCache.episodes.map((e) => {
+          const item = { url: e.url, title: episodeLabel(e.number, e.title), thumb: e.thumb || listCache.poster || '' }; // "Ep<n>. <title>"; own thumb, else the series poster
           if (malId) item.chapters = chapterSourcesFor(malId, e.number); // each queued episode carries its own sources → receiver resolves + auto-skips when it self-advances
           return item;
         });
-        out.playlistCurrent = dom.current >= 0 ? dom.current : 0;
+        out.playlistCurrent = idx;
+      } else if (scraped && (!Array.isArray(scraped.episodes) || scraped.episodes.length <= 1)) {
+        out.playlist = []; // scrape succeeded but the page has no episode list (movie/single) → clear any stale series queue
       }
+      // else: probe failed / the current episode isn't placeable in a scraped list → omit ⇒ keep the held list
       return Object.keys(out).length ? out : null;
     },
   };
