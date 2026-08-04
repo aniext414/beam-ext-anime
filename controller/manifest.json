@@ -21,6 +21,6 @@
     "*justanime*/*",
     "*123animes*/*"
   ],
-  "needs": ["http"],
+  "needs": ["http", "probe"],
   "facets": { "controller": true, "receiver": false }
 }
