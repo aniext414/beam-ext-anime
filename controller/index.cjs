@@ -242,12 +242,16 @@ function scrapeEpisodesAndMal() {
 }
 const SCRAPE_JS = '(' + scrapeEpisodesAndMal.toString() + ')()';
 
-// Where does this episode sit in a scraped list? By canonical page URL first, then episode number (a paginated
-// site can renumber/reflow, but the number is stable). -1 ⇒ not in this list.
-function indexInList(episodes, curUrl, curNum) {
+// Where does this episode sit in a scraped list? By canonical page URL, then (only when allowed) episode number.
+// URL is the IDENTITY signal — it's unique to a series, so a URL match is what proves the episode BELONGS to this
+// list. The episode-number fallback is only for PLACEMENT inside a list already known to be the right series (a
+// paginated site can renumber/reflow, so the number locates the current item). It must NOT be used to decide list
+// membership: a different show's current episode almost always shares a number with the old list (every series has
+// an "ep 1"), so a number match across a STALE cache would wrongly reuse the previous show's playlist. -1 ⇒ not here.
+function indexInList(episodes, curUrl, curNum, allowNumber = true) {
   if (!Array.isArray(episodes)) return -1;
   if (curUrl) for (let i = 0; i < episodes.length; i++) { const u = episodes[i] && episodes[i].url; if (u && u.replace(/[#?].*$/, '') === curUrl) return i; }
-  if (curNum != null) for (let i = 0; i < episodes.length; i++) if (episodes[i] && episodes[i].number === curNum) return i;
+  if (allowNumber && curNum != null) for (let i = 0; i < episodes.length; i++) if (episodes[i] && episodes[i].number === curNum) return i;
   return -1;
 }
 
@@ -278,8 +282,11 @@ module.exports = function makeAnimeExtension(ctx = {}) {
       const curNum = id ? id.episode : null;
 
       // REACQUIRE (re-scrape) only when the cast episode isn't already in the cached list — a first cast, a new
-      // series, or a pagination boundary. The next episode of the same page reuses the cache (no re-scrape).
-      let idx = listCache ? indexInList(listCache.episodes, curUrl, curNum) : -1;
+      // series, or a pagination boundary. The next episode of the same page reuses the cache (no re-scrape). Decide
+      // membership by URL ONLY (allowNumber=false): a number-only match against a stale cache would treat a DIFFERENT
+      // show (whose episode shares a number) as "already cached" and skip the re-scrape, so the receiver would keep
+      // the previous series' playlist. Number-based placement is fine below, against the freshly scraped page.
+      let idx = listCache ? indexInList(listCache.episodes, curUrl, curNum, false) : -1;
       let scraped = null;
       if (idx < 0) {
         if (helpers && typeof helpers.probe === 'function') { try { scraped = await helpers.probe(SCRAPE_JS); } catch { /* page gone / blocked */ } }
