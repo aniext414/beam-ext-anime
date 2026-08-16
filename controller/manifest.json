@@ -1,6 +1,7 @@
 {
   "id": "anime",
-  "name": "Anime (episode list + skip data)",
+  "name": "Anime",
+  "description": "Episode playlists and skip data for anime sites",
   "sites": [
     "*anisuge*/*",
     "*anime.nexus*/*",
